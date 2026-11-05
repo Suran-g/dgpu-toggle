@@ -1,0 +1,7 @@
+{
+  "uuid": "dgpu-toggle@local",
+  "name": "独显开关",
+  "description": "一键让 NVIDIA 独显进入 D3cold，或恢复可用。",
+  "shell-version": ["50"],
+  "version": 1
+}

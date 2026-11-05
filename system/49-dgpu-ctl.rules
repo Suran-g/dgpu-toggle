@@ -1,0 +1,14 @@
+// 允许本机活动会话免密调用 dgpu-ctl（仅这一个程序）
+polkit.addRule(function (action, subject) {
+    if (action.id !== 'org.freedesktop.policykit.exec')
+        return null;
+
+    let program = action.lookup('program');
+    if (program !== '/usr/local/bin/dgpu-ctl')
+        return null;
+
+    if (!subject.local || !subject.active)
+        return null;
+
+    return polkit.Result.YES;
+});

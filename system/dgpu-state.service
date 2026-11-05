@@ -1,0 +1,14 @@
+[Unit]
+Description=Re-apply dGPU node lock state (dgpu-ctl apply)
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+Before=display-manager.service
+ConditionPathExists=/usr/local/bin/dgpu-ctl
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dgpu-ctl apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

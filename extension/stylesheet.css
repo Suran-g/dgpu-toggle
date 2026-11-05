@@ -1,0 +1,9 @@
+.dgpu-confirm-box {
+    spacing: 8px;
+    min-width: 380px;
+}
+
+.dgpu-confirm-list {
+    font-family: monospace;
+    font-size: 0.9em;
+}

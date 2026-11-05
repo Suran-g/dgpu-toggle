@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+# dgpu-ctl — 控制 NVIDIA 独显的 D3cold 与设备节点访问
+#
+# 原理：
+#   1) 保持 nvidia 驱动加载，由驱动在空闲时执行 ACPI _PR3._OFF，使 GPU 进入 D3cold；
+#   2) 停掉常驻持有者（nvidia-persistenced / nvidia-powerd），让 runtime PM 计数能归零；
+#   3) 把 /dev/nvidia* 与 /dev/dri/{card,render}D* 权限设为 0000，
+#      非 root 的 open() 在 VFS 层就被 EACCES 拒绝，不会触达驱动、不会唤醒 GPU；
+#   4) 恢复时把权限改回基线值，ACL 保留（chmod 只改 mask），用户重新可用。
+set -euo pipefail
+
+STATE_DIR=/var/lib/dgpu-ctl
+MODE_FILE="$STATE_DIR/mode"
+PERMS_FILE="$STATE_DIR/baseline-perms"
+LOG_FILE="$STATE_DIR/dgpu-ctl.log"
+LOCK_FILE=/run/dgpu-ctl.lock
+PCI="${DGPU_PCI:-}"
+BASE=""
+TIMEOUT="${DGPU_TIMEOUT:-20}"
+FORCE=0
+CMD=""
+
+usage() {
+	cat <<'EOF'
+用法: dgpu-ctl <命令> [--force]
+
+  status     显示模式、电源状态、节点权限、占用者（无需 root 也能看大部分）
+  off        关闭独显：停守护进程、锁节点、等待 D3cold（需要 root）
+  on         恢复独显可用：恢复节点权限（需要 root）
+  apply      按 /var/lib/dgpu-ctl/mode 重新应用（开机服务用）
+  lock       只按当前模式调整节点权限，不碰服务（udev 事件用）
+  holders    输出占用 /dev/nvidia* 的进程（每行 PID|USER|COMM）
+  pci        打印自动识别到的独显 PCI 地址
+  baseline   记录节点基线权限（安装时用）
+
+  --force    关闭时忽略占用者（可能让正在运行的程序报错）
+EOF
+}
+
+need_root() {
+	if [ "$(id -u)" -ne 0 ]; then
+		echo "需要 root：sudo dgpu-ctl ${CMD:-<命令>}" >&2
+		exit 1
+	fi
+}
+
+log() {
+	mkdir -p "$STATE_DIR" 2>/dev/null || true
+	printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+power_state() { cat "$BASE/power_state" 2>/dev/null || echo unknown; }
+runtime_status() { cat "$BASE/power/runtime_status" 2>/dev/null || echo unknown; }
+current_mode() { if [ -s "$MODE_FILE" ]; then cat "$MODE_FILE"; else echo on; fi; }
+
+# 自动识别 NVIDIA 独显：vendor 0x10de + class 0x0300/0x0302
+# 多卡时可用环境变量 DGPU_PCI=0000:xx:xx.x 指定。
+detect_pci() {
+	if [ -n "${PCI:-}" ] && [ -d "/sys/bus/pci/devices/$PCI" ]; then
+		BASE="/sys/bus/pci/devices/$PCI"
+		return 0
+	fi
+
+	local d v c
+	PCI=""
+	for d in /sys/bus/pci/devices/*; do
+		[ -e "$d/vendor" ] || continue
+		v=$(cat "$d/vendor" 2>/dev/null || true)
+		[ "$v" = "0x10de" ] || continue
+		c=$(cat "$d/class" 2>/dev/null || true)
+		case "$c" in
+			0x0300* | 0x0302*)
+				PCI="${d##*/}"
+				BASE="$d"
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+need_gpu() {
+	if ! detect_pci; then
+		echo "未找到 NVIDIA 独显（vendor 0x10de, class 0x0300/0x0302）" >&2
+		echo "可用 DGPU_PCI=0000:xx:xx.x 手动指定" >&2
+		exit 1
+	fi
+}
+
+publish_pci() {
+	mkdir -p "$STATE_DIR"
+	printf '%s\n' "$PCI" >"$STATE_DIR/pci"
+	chmod 0644 "$STATE_DIR/pci" 2>/dev/null || true
+}
+
+discover_nodes() {
+	NODES=()
+	local n d
+	for n in /dev/nvidia*; do
+		if [ -e "$n" ]; then
+			NODES+=("$n")
+		fi
+	done
+	for d in /sys/class/drm/*; do
+		if [ ! -e "$d/device/vendor" ]; then
+			continue
+		fi
+		if [ "$(cat "$d/device/vendor" 2>/dev/null)" != "0x10de" ]; then
+			continue
+		fi
+		n="/dev/dri/${d##*/}"
+		if [ -e "$n" ]; then
+			NODES+=("$n")
+		fi
+	done
+	if [ "${#NODES[@]}" -gt 1 ]; then
+		mapfile -t NODES < <(printf '%s\n' "${NODES[@]}" | sort -u)
+	fi
+}
+
+record_baseline() {
+	publish_pci
+	if [ -s "$PERMS_FILE" ]; then
+		echo "基线已存在: $PERMS_FILE"
+		return 0
+	fi
+	mkdir -p "$STATE_DIR"
+	: >"$PERMS_FILE"
+	local n kept=0 skipped=0
+	for n in "${NODES[@]}"; do
+		if [ "$(stat -c '%a' "$n" 2>/dev/null)" = "0000" ]; then
+			skipped=$((skipped + 1))
+			continue
+		fi
+		stat -c '%n|%a|%u|%g' "$n" >>"$PERMS_FILE"
+		kept=$((kept + 1))
+	done
+	chmod 0644 "$PERMS_FILE"
+	echo "已记录 $kept 个节点的基线权限（跳过已锁定 $skipped 个）"
+}
+
+# 只改 mode：chmod 会把 ACL 的 mask 一起置 0，命名用户 ACL 仍然保留，
+# 后续 chmod 回基线值时 ACL 自动恢复生效。
+apply_off() {
+	local n
+	for n in "${NODES[@]}"; do
+		chmod 0000 "$n"
+	done
+}
+
+apply_on() {
+	local n mode uid gid found
+	if [ -s "$PERMS_FILE" ]; then
+		while IFS='|' read -r n mode uid gid; do
+			if [ -z "${n:-}" ] || [ ! -e "$n" ]; then
+				continue
+			fi
+			chown "$uid:$gid" "$n" 2>/dev/null || true
+			chmod "$mode" "$n" 2>/dev/null || true
+		done <"$PERMS_FILE"
+	fi
+	for n in "${NODES[@]}"; do
+		found=0
+		if [ -s "$PERMS_FILE" ]; then
+			while IFS='|' read -r line _; do
+				if [ "$line" = "$n" ]; then
+					found=1
+					break
+				fi
+			done <"$PERMS_FILE"
+		fi
+		if [ "$found" -eq 1 ]; then
+			continue
+		fi
+		case "$n" in
+			/dev/nvidia*)
+				chmod 0666 "$n"
+				;;
+			/dev/dri/card*)
+				chown root:video "$n" 2>/dev/null || true
+				chmod 0660 "$n"
+				;;
+			/dev/dri/render*)
+				chown root:render "$n" 2>/dev/null || true
+				chmod 0660 "$n"
+				;;
+		esac
+	done
+}
+
+unit_field() {
+	local u=$1 f=$2 v
+	v=$(systemctl show "$u" -p "$f" --value 2>/dev/null || true)
+	printf '%s' "${v:-unknown}"
+}
+
+check_holders() {
+	local out n
+	local holders=()
+	for n in "${NODES[@]}"; do
+		case "$n" in
+			/dev/nvidia*) holders+=("$n") ;;
+		esac
+	done
+	if [ "${#holders[@]}" -eq 0 ]; then
+		return 0
+	fi
+	out=$(fuser -v "${holders[@]}" 2>&1 || true)
+	if [ -n "$out" ]; then
+		printf '%s\n' "$out"
+		if [ "$FORCE" -ne 1 ]; then
+			echo
+			echo "以上进程正在使用独显；强制关闭可能让它们报错或崩溃。"
+			echo "确认强制关闭请执行：sudo dgpu-ctl off --force"
+			exit 2
+		fi
+		echo "已指定 --force，继续。"
+	fi
+}
+
+wait_d3cold() {
+	local i
+	for ((i = 0; i < TIMEOUT * 2; i++)); do
+		if [ "$(power_state)" = "D3cold" ]; then
+			return 0
+		fi
+		sleep 0.5
+	done
+	return 1
+}
+
+cmd_status() {
+	need_gpu
+	local n h
+	echo "模式        : $(current_mode)"
+	echo "PCI 设备    : $PCI"
+	echo "power_state : $(power_state)"
+	echo "runtime     : $(runtime_status)"
+	echo "服务        : persistenced=$(unit_field nvidia-persistenced UnitFileState)/$(unit_field nvidia-persistenced ActiveState)"
+	echo "              powerd=$(unit_field nvidia-powerd UnitFileState)/$(unit_field nvidia-powerd ActiveState)"
+	discover_nodes
+	echo "节点(${#NODES[@]}):"
+	for n in "${NODES[@]}"; do
+		printf '  %s %s\n' "$(stat -c '%a %U:%G' "$n" 2>/dev/null)" "$n"
+	done
+	if [ "$(id -u)" -eq 0 ]; then
+		h=$(fuser -v "${NODES[@]}" 2>&1 || true)
+		if [ -n "$h" ]; then
+			echo "占用者:"
+			printf '%s\n' "$h"
+			echo "（/dev/dri/* 的占用不影响 D3cold；真正阻止休眠的是 /dev/nvidia*）"
+		else
+			echo "占用者      : 无"
+		fi
+	fi
+}
+
+cmd_off() {
+	need_root
+	need_gpu
+	publish_pci
+	mkdir -p "$STATE_DIR"
+	exec 9>"$LOCK_FILE"
+	flock -n 9 || {
+		echo "另一个 dgpu-ctl 正在运行" >&2
+		exit 1
+	}
+	discover_nodes
+	if [ "${#NODES[@]}" -eq 0 ]; then
+		echo "未发现独显节点" >&2
+		exit 1
+	fi
+	if [ "$(current_mode)" = "off" ]; then
+		echo "当前已是关闭状态"
+		cmd_status
+		return 0
+	fi
+	record_baseline
+	check_holders
+	systemctl mask --now nvidia-persistenced >/dev/null 2>&1 || true
+	systemctl disable --now nvidia-powerd >/dev/null 2>&1 || true
+	apply_off
+	echo off >"$MODE_FILE"
+	log "off: $(printf '%s ' "${NODES[@]}")"
+	if wait_d3cold; then
+		echo "独显已关闭：节点已锁，power_state=D3cold"
+	else
+		echo "警告：节点已锁，但 ${TIMEOUT}s 内未进入 D3cold（当前 $(power_state)/$(runtime_status)）"
+	fi
+	cmd_status
+}
+
+cmd_on() {
+	need_root
+	need_gpu
+	publish_pci
+	discover_nodes
+	apply_on
+	echo on >"$MODE_FILE"
+	log "on"
+	echo "独显已恢复可用；它会在下次被程序调用时唤醒。"
+	cmd_status
+}
+
+cmd_apply() {
+	need_root
+	need_gpu
+	publish_pci
+	mkdir -p "$STATE_DIR"
+	discover_nodes
+	case "$(current_mode)" in
+		off)
+			systemctl mask --now nvidia-persistenced >/dev/null 2>&1 || true
+			systemctl disable --now nvidia-powerd >/dev/null 2>&1 || true
+			apply_off
+			log "apply off"
+			;;
+		*)
+			apply_on
+			log "apply on"
+			;;
+	esac
+}
+
+# udev 事件里调用：只改权限，不调用 systemctl（避免 udev 早期与 systemd 交互）
+cmd_lock() {
+	need_root
+	need_gpu
+	discover_nodes
+	if [ "$(current_mode)" = "off" ]; then
+		apply_off
+	else
+		apply_on
+	fi
+}
+
+# 只输出真正会阻止 D3cold 的 /dev/nvidia* 占用者
+cmd_holders() {
+	need_root
+	need_gpu
+	discover_nodes
+	local n p pids
+	local holders=()
+	for n in "${NODES[@]}"; do
+		case "$n" in
+			/dev/nvidia*) holders+=("$n") ;;
+		esac
+	done
+	if [ "${#holders[@]}" -eq 0 ]; then
+		return 0
+	fi
+	pids=$(fuser "${holders[@]}" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u || true)
+	for p in $pids; do
+		ps -o pid=,user=,comm= -p "$p" 2>/dev/null |
+			awk 'NF >= 3 { printf "%s|%s|%s\n", $1, $2, $3 }'
+	done
+}
+
+cmd_pci() {
+	need_gpu
+	printf '%s\n' "$PCI"
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--force) FORCE=1 ;;
+		status | off | on | apply | lock | holders | pci | baseline) CMD=$1 ;;
+		-h | --help) usage; exit 0 ;;
+		*)
+			echo "未知参数: $1" >&2
+			usage
+			exit 1
+			;;
+	esac
+	shift
+done
+
+if [ -z "$CMD" ]; then
+	usage
+	exit 1
+fi
+
+case "$CMD" in
+	status)
+		discover_nodes
+		cmd_status
+		;;
+	off) cmd_off ;;
+	on) cmd_on ;;
+	apply) cmd_apply ;;
+	lock) cmd_lock ;;
+	holders) cmd_holders ;;
+	pci) cmd_pci ;;
+	baseline)
+		need_root
+		discover_nodes
+		record_baseline
+		;;
+esac

@@ -1,0 +1,9 @@
+# 节点出现/变化时按当前模式设置权限。
+# 注意：/dev/nvidia* 由 nvidia-modprobe 用 mknod 创建，没有 udev class，
+# 因此这里只处理 DRM 节点；nvidia 字符设备由 PCI bind 规则和 dgpu-state.service 覆盖。
+
+ACTION=="add|change", SUBSYSTEM=="drm", ATTRS{vendor}=="0x10de", RUN+="/usr/local/bin/dgpu-ctl lock"
+
+# nvidia 驱动绑定 PCI 设备后，71-nvidia.rules 已先创建 /dev/nvidia*，
+# 本规则排在 99，能赶在它们被打开之前执行。
+ACTION=="bind", SUBSYSTEM=="pci", DRIVERS=="nvidia", RUN+="/usr/local/bin/dgpu-ctl lock"
