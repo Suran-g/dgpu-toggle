@@ -1,7 +1,9 @@
 {
-  "uuid": "dgpu-toggle@local",
-  "name": "独显开关",
-  "description": "一键让 NVIDIA 独显进入 D3cold，或恢复可用。",
+  "uuid": "dgpu-toggle@suran-g.github.io",
+  "name": "dGPU Toggle (独显开关)",
+  "description": "One-click GNOME Shell Quick Settings toggle to put an NVIDIA laptop dGPU into D3cold (deep power-off) and restore it when needed.\n\n一键让 NVIDIA 笔记本独显进入 D3cold（断电）并在需要时恢复可用的 GNOME Shell Quick Settings 开关。\n\nThis extension is only the GNOME Shell UI. It does not include the system-level components: you must separately install the system helper (dgpu-ctl), systemd service, udev rules, and polkit rule from the project repository (https://github.com/Suran-g/dgpu-toggle) by running \"sudo ./install.sh\" in the repository root (use \"sudo ./install.sh --no-extension\" if you installed this extension from extensions.gnome.org). The extension package itself does not contain those components.\n\n本扩展仅为 GNOME Shell 界面，不包含系统级组件。需要另行从项目仓库 https://github.com/Suran-g/dgpu-toggle 获取代码，并在仓库根目录运行 sudo ./install.sh 安装系统级 helper（dgpu-ctl）、systemd 服务、udev 规则与 polkit 规则（若扩展通过 extensions.gnome.org 安装，请运行 sudo ./install.sh --no-extension）；扩展包本身不包含这些组件。",
   "shell-version": ["50"],
-  "version": 1
+  "url": "https://github.com/Suran-g/dgpu-toggle",
+  "gettext-domain": "dgpu-toggle@suran-g.github.io",
+  "version-name": "0.1.0"
 }

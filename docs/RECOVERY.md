@@ -33,14 +33,21 @@ sudo systemctl reboot
 
 ```bash
 gsettings set org.gnome.shell disable-user-extensions false
-gnome-extensions enable dgpu-toggle@local
+gnome-extensions enable dgpu-toggle@suran-g.github.io
+ls ~/.local/share/gnome-shell/extensions/   # 确认没有旧 UUID 目录残留
 ```
+
+扩展 UUID 为 `dgpu-toggle@suran-g.github.io`。如果仍有历史目录
+`dgpu-toggle@local` 或 `dgpu-toggle@suran.local`，重新运行安装或卸载脚本会自动清理。
 
 ## 完全卸载
 
 ```bash
 sudo ./uninstall.sh
 ```
+
+卸载器会删除新 UUID `dgpu-toggle@suran-g.github.io` 以及历史 UUID
+`dgpu-toggle@local`、`dgpu-toggle@suran.local` 的扩展目录，并移除系统组件与睡眠钩子。
 
 ## 查看错误
 

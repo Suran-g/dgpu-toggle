@@ -1,0 +1,79 @@
+# Translation template for the dgpu-toggle GNOME Shell extension.
+# Copyright (C) 2026 dgpu-toggle contributors
+# This file is distributed under the same license as the dgpu-toggle package.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: dgpu-toggle 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/Suran-g/dgpu-toggle/issues\n"
+"POT-Creation-Date: 2026-12-17 10:00+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=INTEGER; plural=FORMULA;\n"
+
+#: extension/extension.js:40
+msgid "dGPU"
+msgstr ""
+
+#: extension/extension.js:142
+msgid "No discrete GPU found"
+msgstr ""
+
+#: extension/extension.js:154
+msgid "Off"
+msgstr ""
+
+#: extension/extension.js:154
+msgid "Off (not powered down)"
+msgstr ""
+
+#: extension/extension.js:156
+msgid "Available · suspended"
+msgstr ""
+
+#: extension/extension.js:156
+msgid "Available · in use"
+msgstr ""
+
+#: extension/extension.js:249
+msgid "Switching…"
+msgstr ""
+
+#: extension/extension.js:258 extension/extension.js:268
+#: extension/extension.js:282 extension/extension.js:290
+msgid "dGPU Toggle"
+msgstr ""
+
+#: extension/extension.js:258
+msgid "Failed to enable"
+msgstr ""
+
+#: extension/extension.js:268
+msgid "Could not read processes using the GPU"
+msgstr ""
+
+#: extension/extension.js:282 extension/extension.js:290
+msgid "Failed to disable"
+msgstr ""
+
+#: extension/extension.js:393
+msgid "The following processes are using the discrete GPU:"
+msgstr ""
+
+#: extension/extension.js:405
+msgid "Continuing to disable will not terminate these processes; their open device handles will remain until the programs exit, and the affected programs may report errors. Closing them manually first is recommended."
+msgstr ""
+
+#: extension/extension.js:413
+msgid "Cancel"
+msgstr ""
+
+#: extension/extension.js:417
+msgid "Continue disabling"
+msgstr ""
