@@ -8,14 +8,20 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SRC=$(cd "$(dirname "$0")" && pwd)
-UUID="dgpu-toggle@local"
+UUID="dgpu-toggle@suran-g.github.io"
 DEST=$(cat /var/backups/dgpu-ctl/LATEST 2>/dev/null || true)
 
 # 先恢复节点权限，再删 helper
 if [ -x /usr/local/bin/dgpu-ctl ]; then
 	/usr/local/bin/dgpu-ctl on || true
 else
-	chmod 0666 /dev/nvidia* 2>/dev/null || true
+	for n in /dev/nvidia*; do
+		if [ -d "$n" ]; then
+			chmod 0755 "$n" 2>/dev/null || true
+		elif [ -e "$n" ]; then
+			chmod 0666 "$n" 2>/dev/null || true
+		fi
+	done
 	for n in /dev/dri/card* /dev/dri/renderD*; do
 		if [ -e "$n" ]; then
 			chmod 0660 "$n" 2>/dev/null || true
@@ -25,6 +31,8 @@ fi
 
 systemctl disable --now dgpu-state.service 2>/dev/null || true
 rm -f /etc/systemd/system/dgpu-state.service
+rm -f /usr/lib/systemd/system-sleep/dgpu-sleep-hook
+rm -f /etc/systemd/system-sleep/dgpu-sleep-hook
 rm -f /etc/udev/rules.d/99-dgpu-lock.rules
 rm -f /etc/polkit-1/rules.d/49-dgpu-ctl.rules
 systemctl daemon-reload
@@ -42,7 +50,13 @@ fi
 if [ -n "$TARGET_USER" ]; then
 	HOME_DIR=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 	if [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ]; then
-		rm -rf "$HOME_DIR/.local/share/gnome-shell/extensions/$UUID"
+		EXT_ROOT="$HOME_DIR/.local/share/gnome-shell/extensions"
+		for ext_uuid in "$UUID" "dgpu-toggle@local" "dgpu-toggle@suran.local"; do
+			EXT_DIR="$EXT_ROOT/$ext_uuid"
+			if [ -e "$EXT_DIR" ] || [ -L "$EXT_DIR" ]; then
+				rm -rf -- "$EXT_DIR"
+			fi
+		done
 	fi
 fi
 

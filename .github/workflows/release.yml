@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate tag and version consistency
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="$(tr -d '[:space:]' < VERSION)"
+          meta="$(python3 -c 'import json; m=json.load(open("extension/metadata.json", encoding="utf-8")); print(m["uuid"], m["gettext-domain"], m["version-name"])')"
+          read -r meta_uuid meta_domain meta_version <<<"$meta"
+          if [ -z "$version" ]; then
+            echo "::error::VERSION 为空"
+            exit 1
+          fi
+          if [ "$tag" != "v$version" ]; then
+            echo "::error::tag '$tag' 与 VERSION '$version' 不一致（应为 v$version）"
+            exit 1
+          fi
+          if [ "$meta_version" != "$version" ]; then
+            echo "::error::metadata.json 的 version-name '$meta_version' 与 VERSION '$version' 不一致"
+            exit 1
+          fi
+          if [ "$meta_domain" != "$meta_uuid" ]; then
+            echo "::error::metadata.json 的 gettext-domain '$meta_domain' 与 uuid '$meta_uuid' 不一致"
+            exit 1
+          fi
+          echo "版本校验通过: tag=$tag uuid=$meta_uuid version=$version"
+
+      - name: Install packaging dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gettext zip
+
+      - name: Build release artifacts
+        run: ./package.sh
+
+      - name: Verify release artifacts and checksums
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          uuid="$(python3 -c 'import json; print(json.load(open("extension/metadata.json", encoding="utf-8"))["uuid"])')"
+          artifacts=(
+            "dist/dgpu-toggle-${version}.tar.gz"
+            "dist/dgpu-toggle-${version}.zip"
+            "dist/${uuid}.shell-extension.zip"
+            "dist/SHA256SUMS"
+          )
+          for artifact in "${artifacts[@]}"; do
+            if [ ! -s "$artifact" ]; then
+              echo "::error::缺少或为空的发布产物: $artifact"
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          uuid="$(python3 -c 'import json; print(json.load(open("extension/metadata.json", encoding="utf-8"))["uuid"])')"
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '$tag' 已存在，拒绝覆盖"
+            exit 1
+          fi
+          gh release create "$tag" \
+            "dist/dgpu-toggle-${version}.tar.gz" \
+            "dist/dgpu-toggle-${version}.zip" \
+            "dist/${uuid}.shell-extension.zip" \
+            "dist/SHA256SUMS" \
+            --title "dgpu-toggle ${tag}" \
+            --generate-notes \
+            --verify-tag

@@ -1,0 +1,17 @@
+#!/bin/sh
+# systemd sleep hook: on resume, re-apply the current dgpu-ctl lock state.
+#
+# - Only runs in the "post" (resume) phase, never "pre".
+# - Calls dgpu-ctl apply with a bounded timeout so suspend/resume cannot hang.
+# - Always exits 0 so a failure here cannot block or fail the sleep cycle.
+# - This only replays node/service lock state for the current mode; it is NOT
+#   a workaround for the upstream mutter 50.1 suspend/resume crash.
+set -u
+
+[ "${1:-}" = "post" ] || exit 0
+
+if [ -x /usr/local/bin/dgpu-ctl ]; then
+	/usr/bin/timeout --kill-after=2s 10s /usr/local/bin/dgpu-ctl apply >/dev/null 2>&1 || true
+fi
+
+exit 0

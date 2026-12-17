@@ -12,13 +12,17 @@ set -euo pipefail
 STATE_DIR=/var/lib/dgpu-ctl
 MODE_FILE="$STATE_DIR/mode"
 PERMS_FILE="$STATE_DIR/baseline-perms"
+SERVICE_STATE_FILE="$STATE_DIR/service-state"
 LOG_FILE="$STATE_DIR/dgpu-ctl.log"
 LOCK_FILE=/run/dgpu-ctl.lock
 PCI="${DGPU_PCI:-}"
 BASE=""
 TIMEOUT="${DGPU_TIMEOUT:-20}"
 FORCE=0
+REFRESH=0
+LOCK_ACQUIRED=0
 CMD=""
+SERVICES=(nvidia-persistenced nvidia-powerd)
 
 usage() {
 	cat <<'EOF'
@@ -26,15 +30,34 @@ usage() {
 
   status     显示模式、电源状态、节点权限、占用者（无需 root 也能看大部分）
   off        关闭独显：停守护进程、锁节点、等待 D3cold（需要 root）
-  on         恢复独显可用：恢复节点权限（需要 root）
-  apply      按 /var/lib/dgpu-ctl/mode 重新应用（开机服务用）
+  on         恢复独显可用：恢复节点权限及 off 前记录的服务状态（需要 root）
+  apply      按 /var/lib/dgpu-ctl/mode 重新应用（开机服务与唤醒钩子用）
   lock       只按当前模式调整节点权限，不碰服务（udev 事件用）
   holders    输出占用 /dev/nvidia* 的进程（每行 PID|USER|COMM）
   pci        打印自动识别到的独显 PCI 地址
-  baseline   记录节点基线权限（安装时用）
+  baseline [--refresh]
+             记录节点基线权限；--refresh 在节点未锁定时重建基线（驱动更新后使用）
 
-  --force    关闭时忽略占用者（可能让正在运行的程序报错）
+  --force    关闭时忽略占用检查继续执行（不会结束占用进程；已有句柄可能保留到程序退出）
+  --refresh  与 baseline 一起使用，重新记录节点基线权限
 EOF
+}
+
+acquire_lock() {
+	local cmd_kind="${1:-$CMD}"
+	if [ "$LOCK_ACQUIRED" -eq 1 ]; then
+		return 0
+	fi
+	exec 9>"$LOCK_FILE"
+	if ! flock -n 9; then
+		if [ "$cmd_kind" = "lock" ]; then
+			echo "另一个 dgpu-ctl 正在运行，跳过本轮 lock" >&2
+			exit 0
+		fi
+		echo "另一个 dgpu-ctl 正在运行" >&2
+		exit 1
+	fi
+	LOCK_ACQUIRED=1
 }
 
 need_root() {
@@ -119,44 +142,104 @@ discover_nodes() {
 }
 
 record_baseline() {
+	local refresh="${1:-0}"
 	publish_pci
-	if [ -s "$PERMS_FILE" ]; then
+	if [ -s "$PERMS_FILE" ] && [ "$refresh" -ne 1 ]; then
 		echo "基线已存在: $PERMS_FILE"
 		return 0
 	fi
+	if [ "$refresh" -eq 1 ] && [ "$(current_mode)" = "off" ]; then
+		echo "错误：当前为 off 模式，节点已锁定，不能刷新基线；请先执行 sudo dgpu-ctl on 再重试" >&2
+		return 1
+	fi
 	mkdir -p "$STATE_DIR"
-	: >"$PERMS_FILE"
-	local n kept=0 skipped=0
+	local tmp n info mode uid gid kept=0 skipped=0
+	tmp=$(mktemp "$STATE_DIR/.baseline-perms.XXXXXX") || {
+		echo "错误：无法创建基线临时文件" >&2
+		return 1
+	}
 	for n in "${NODES[@]}"; do
-		if [ "$(stat -c '%a' "$n" 2>/dev/null)" = "0000" ]; then
+		info=$(stat -c '%a|%u|%g' "$n" 2>/dev/null || true)
+		if [ -z "$info" ]; then
+			echo "警告：无法读取节点状态，跳过：$n" >&2
+			continue
+		fi
+		mode=${info%%|*}
+		if [ "$mode" = "0000" ]; then
 			skipped=$((skipped + 1))
 			continue
 		fi
-		stat -c '%n|%a|%u|%g' "$n" >>"$PERMS_FILE"
+		printf '%s|%s\n' "$n" "$info" >>"$tmp"
 		kept=$((kept + 1))
 	done
-	chmod 0644 "$PERMS_FILE"
-	echo "已记录 $kept 个节点的基线权限（跳过已锁定 $skipped 个）"
+	if [ "$refresh" -eq 1 ] && [ "$kept" -eq 0 ]; then
+		rm -f "$tmp"
+		if [ "$skipped" -gt 0 ]; then
+			echo "错误：所有节点均处于 0000 锁定状态，无法刷新基线；请先执行 sudo dgpu-ctl on" >&2
+		else
+			echo "错误：未发现可记录的独显节点，未修改基线" >&2
+		fi
+		return 1
+	fi
+	chmod 0644 "$tmp" 2>/dev/null || true
+	if ! mv -f "$tmp" "$PERMS_FILE"; then
+		rm -f "$tmp"
+		echo "错误：无法写入基线文件 $PERMS_FILE" >&2
+		return 1
+	fi
+	if [ "$refresh" -eq 1 ]; then
+		echo "已刷新 $kept 个节点的基线权限（跳过已锁定 $skipped 个）"
+	else
+		echo "已记录 $kept 个节点的基线权限（跳过已锁定 $skipped 个）"
+	fi
 }
 
 # 只改 mode：chmod 会把 ACL 的 mask 一起置 0，命名用户 ACL 仍然保留，
 # 后续 chmod 回基线值时 ACL 自动恢复生效。
+# 任一节点失败时回滚本次已修改的节点，并向 stderr 报错。
 apply_off() {
-	local n
+	local n prev chmod_err i
+	local -a changed=()
+	local -a prev_modes=()
 	for n in "${NODES[@]}"; do
-		chmod 0000 "$n"
+		prev=$(stat -c '%a' "$n" 2>/dev/null || true)
+		if [ -z "$prev" ]; then
+			echo "错误：无法读取节点 $n 的当前权限" >&2
+			for ((i = ${#changed[@]} - 1; i >= 0; i--)); do
+				chmod "${prev_modes[$i]}" "${changed[$i]}" 2>/dev/null ||
+					echo "警告：回滚节点权限失败：${changed[$i]}（应为 ${prev_modes[$i]}）" >&2
+			done
+			echo "错误：锁定节点失败，已回滚本次已修改的 ${#changed[@]} 个节点" >&2
+			return 1
+		fi
+		if chmod_err=$(chmod 0000 "$n" 2>&1); then
+			changed+=("$n")
+			prev_modes+=("$prev")
+		else
+			echo "错误：无法锁定节点 $n：${chmod_err:-chmod 0000 失败}" >&2
+			for ((i = ${#changed[@]} - 1; i >= 0; i--)); do
+				chmod "${prev_modes[$i]}" "${changed[$i]}" 2>/dev/null ||
+					echo "警告：回滚节点权限失败：${changed[$i]}（应为 ${prev_modes[$i]}）" >&2
+			done
+			echo "错误：锁定节点失败，已回滚本次已修改的 ${#changed[@]} 个节点" >&2
+			return 1
+		fi
 	done
+	return 0
 }
 
 apply_on() {
-	local n mode uid gid found
+	local n mode uid gid found line rc=0
 	if [ -s "$PERMS_FILE" ]; then
 		while IFS='|' read -r n mode uid gid; do
 			if [ -z "${n:-}" ] || [ ! -e "$n" ]; then
 				continue
 			fi
 			chown "$uid:$gid" "$n" 2>/dev/null || true
-			chmod "$mode" "$n" 2>/dev/null || true
+			if ! chmod "$mode" "$n" 2>/dev/null; then
+				echo "错误：无法恢复节点 $n 的权限为 $mode" >&2
+				rc=1
+			fi
 		done <"$PERMS_FILE"
 	fi
 	for n in "${NODES[@]}"; do
@@ -172,26 +255,148 @@ apply_on() {
 		if [ "$found" -eq 1 ]; then
 			continue
 		fi
+		if [ -d "$n" ]; then
+			if ! chmod 0755 "$n" 2>/dev/null; then
+				echo "错误：无法恢复目录节点 $n 的权限为 0755" >&2
+				rc=1
+			fi
+			continue
+		fi
 		case "$n" in
 			/dev/nvidia*)
-				chmod 0666 "$n"
+				if ! chmod 0666 "$n" 2>/dev/null; then
+					echo "错误：无法恢复节点 $n 的权限为 0666" >&2
+					rc=1
+				fi
 				;;
 			/dev/dri/card*)
 				chown root:video "$n" 2>/dev/null || true
-				chmod 0660 "$n"
+				if ! chmod 0660 "$n" 2>/dev/null; then
+					echo "错误：无法恢复节点 $n 的权限为 0660" >&2
+					rc=1
+				fi
 				;;
 			/dev/dri/render*)
 				chown root:render "$n" 2>/dev/null || true
-				chmod 0660 "$n"
+				if ! chmod 0660 "$n" 2>/dev/null; then
+					echo "错误：无法恢复节点 $n 的权限为 0660" >&2
+					rc=1
+				fi
 				;;
 		esac
 	done
+	return "$rc"
 }
 
 unit_field() {
 	local u=$1 f=$2 v
 	v=$(systemctl show "$u" -p "$f" --value 2>/dev/null || true)
 	printf '%s' "${v:-unknown}"
+}
+
+# 仅在 off 首次停用服务前记录；若记录已存在（例如上次 off 中途失败），保留最初的原始状态。
+record_service_states() {
+	if [ -s "$SERVICE_STATE_FILE" ]; then
+		return 0
+	fi
+	mkdir -p "$STATE_DIR"
+	local u file_state active_state tmp
+	tmp=$(mktemp "$STATE_DIR/.service-state.XXXXXX") || {
+		echo "错误：无法创建服务状态记录临时文件" >&2
+		return 1
+	}
+	for u in "${SERVICES[@]}"; do
+		file_state=$(unit_field "$u" UnitFileState)
+		active_state=$(unit_field "$u" ActiveState)
+		if ! printf '%s|%s|%s\n' "$u" "$file_state" "$active_state" >>"$tmp"; then
+			rm -f "$tmp"
+			echo "错误：无法写入服务状态记录临时文件" >&2
+			return 1
+		fi
+	done
+	chmod 0644 "$tmp" 2>/dev/null || true
+	if ! mv -f "$tmp" "$SERVICE_STATE_FILE"; then
+		rm -f "$tmp"
+		echo "错误：无法写入服务状态记录 $SERVICE_STATE_FILE" >&2
+		return 1
+	fi
+}
+
+# 记录格式：每行 unit|UnitFileState|ActiveState。全部恢复成功后才清除记录。
+restore_service_states() {
+	[ -s "$SERVICE_STATE_FILE" ] || return 0
+	local u file_state active_state cur rc=0
+	while IFS='|' read -r u file_state active_state; do
+		[ -n "${u:-}" ] || continue
+		cur=$(unit_field "$u" UnitFileState)
+		case "$file_state" in
+			masked)
+				if [ "$cur" != "masked" ]; then
+					if ! systemctl mask "$u" >/dev/null 2>&1; then
+						echo "错误：无法恢复服务 $u 的 masked 状态" >&2
+						rc=1
+					fi
+				fi
+				;;
+			enabled)
+				if [ "$cur" = "masked" ]; then
+					if ! systemctl unmask "$u" >/dev/null 2>&1; then
+						echo "错误：无法 unmask 服务 $u" >&2
+						rc=1
+					fi
+				fi
+				if ! systemctl enable "$u" >/dev/null 2>&1; then
+					echo "错误：无法 enable 服务 $u" >&2
+					rc=1
+				fi
+				;;
+			disabled)
+				if [ "$cur" = "masked" ]; then
+					if ! systemctl unmask "$u" >/dev/null 2>&1; then
+						echo "错误：无法 unmask 服务 $u" >&2
+						rc=1
+					fi
+				fi
+				if ! systemctl disable "$u" >/dev/null 2>&1; then
+					echo "错误：无法 disable 服务 $u" >&2
+					rc=1
+				fi
+				;;
+			unknown | "") ;;
+			*)
+				if [ "$cur" = "masked" ]; then
+					if ! systemctl unmask "$u" >/dev/null 2>&1; then
+						echo "错误：无法 unmask 服务 $u" >&2
+						rc=1
+					fi
+				fi
+				;;
+		esac
+		case "$active_state" in
+			active | activating | reloading)
+				if ! systemctl start "$u" >/dev/null 2>&1; then
+					echo "错误：无法启动服务 $u（原状态为 $active_state）" >&2
+					rc=1
+				fi
+				;;
+			inactive | deactivating)
+				if ! systemctl stop "$u" >/dev/null 2>&1; then
+					echo "错误：无法停止服务 $u（原状态为 $active_state）" >&2
+					rc=1
+				fi
+				;;
+			failed)
+				systemctl stop "$u" >/dev/null 2>&1 || true
+				;;
+			*) ;;
+		esac
+	done <"$SERVICE_STATE_FILE"
+	if [ "$rc" -eq 0 ]; then
+		rm -f "$SERVICE_STATE_FILE"
+	else
+		echo "警告：部分服务状态未能恢复，保留记录 $SERVICE_STATE_FILE 供重试" >&2
+	fi
+	return "$rc"
 }
 
 check_holders() {
@@ -210,11 +415,11 @@ check_holders() {
 		printf '%s\n' "$out"
 		if [ "$FORCE" -ne 1 ]; then
 			echo
-			echo "以上进程正在使用独显；强制关闭可能让它们报错或崩溃。"
-			echo "确认强制关闭请执行：sudo dgpu-ctl off --force"
+			echo "以上进程正在使用独显；继续关闭不会结束这些进程，已打开的设备句柄会保持到程序退出，相关程序可能报错或崩溃。"
+			echo "建议先手动关闭它们；确认继续关闭请执行：sudo dgpu-ctl off --force"
 			exit 2
 		fi
-		echo "已指定 --force，继续。"
+		echo "已指定 --force，继续关闭（不会结束占用进程）。"
 	fi
 }
 
@@ -258,13 +463,9 @@ cmd_status() {
 cmd_off() {
 	need_root
 	need_gpu
+	acquire_lock off
 	publish_pci
 	mkdir -p "$STATE_DIR"
-	exec 9>"$LOCK_FILE"
-	flock -n 9 || {
-		echo "另一个 dgpu-ctl 正在运行" >&2
-		exit 1
-	}
 	discover_nodes
 	if [ "${#NODES[@]}" -eq 0 ]; then
 		echo "未发现独显节点" >&2
@@ -277,10 +478,18 @@ cmd_off() {
 	fi
 	record_baseline
 	check_holders
+	if ! record_service_states; then
+		echo "错误：无法记录服务原始状态，已中止关闭" >&2
+		exit 1
+	fi
 	systemctl mask --now nvidia-persistenced >/dev/null 2>&1 || true
 	systemctl disable --now nvidia-powerd >/dev/null 2>&1 || true
-	apply_off
-	echo off >"$MODE_FILE"
+	if ! apply_off; then
+		echo "错误：锁定节点失败，正在恢复服务状态" >&2
+		restore_service_states || true
+		exit 1
+	fi
+	printf 'off\n' >"$MODE_FILE"
 	log "off: $(printf '%s ' "${NODES[@]}")"
 	if wait_d3cold; then
 		echo "独显已关闭：节点已锁，power_state=D3cold"
@@ -293,10 +502,19 @@ cmd_off() {
 cmd_on() {
 	need_root
 	need_gpu
+	acquire_lock on
 	publish_pci
+	mkdir -p "$STATE_DIR"
 	discover_nodes
-	apply_on
-	echo on >"$MODE_FILE"
+	if ! apply_on; then
+		echo "错误：恢复节点权限失败，未切换为 on" >&2
+		exit 1
+	fi
+	if ! restore_service_states; then
+		echo "错误：恢复服务状态失败，未写入 on 模式（服务状态记录已保留）" >&2
+		exit 1
+	fi
+	printf 'on\n' >"$MODE_FILE"
 	log "on"
 	echo "独显已恢复可用；它会在下次被程序调用时唤醒。"
 	cmd_status
@@ -305,6 +523,7 @@ cmd_on() {
 cmd_apply() {
 	need_root
 	need_gpu
+	acquire_lock apply
 	publish_pci
 	mkdir -p "$STATE_DIR"
 	discover_nodes
@@ -326,6 +545,7 @@ cmd_apply() {
 cmd_lock() {
 	need_root
 	need_gpu
+	acquire_lock lock
 	discover_nodes
 	if [ "$(current_mode)" = "off" ]; then
 		apply_off
@@ -364,6 +584,7 @@ cmd_pci() {
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--force) FORCE=1 ;;
+		--refresh) REFRESH=1 ;;
 		status | off | on | apply | lock | holders | pci | baseline) CMD=$1 ;;
 		-h | --help) usage; exit 0 ;;
 		*)
@@ -380,6 +601,11 @@ if [ -z "$CMD" ]; then
 	exit 1
 fi
 
+if [ "$REFRESH" -eq 1 ] && [ "$CMD" != "baseline" ]; then
+	echo "--refresh 只能与 baseline 一起使用" >&2
+	exit 1
+fi
+
 case "$CMD" in
 	status)
 		discover_nodes
@@ -393,7 +619,8 @@ case "$CMD" in
 	pci) cmd_pci ;;
 	baseline)
 		need_root
+		acquire_lock baseline
 		discover_nodes
-		record_baseline
+		record_baseline "$REFRESH"
 		;;
 esac
